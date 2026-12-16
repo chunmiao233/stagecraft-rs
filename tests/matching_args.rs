@@ -246,7 +246,11 @@ fn question_mark_and_character_classes_select_exact_basenames() {
     expect_file_args(&repo, "negated_class.args", &["d.log", "e.log"]);
 }
 
-#[cfg(unix)]
+// macOS cannot create filenames with arbitrary non-UTF-8 bytes (APFS
+// rejects them with EILSEQ), so this filesystem-level test is Linux/other
+// Unix only. The byte-preservation logic itself is covered cross-platform
+// by the unix_preserves_non_utf8_path_bytes unit test.
+#[cfg(all(unix, not(target_os = "macos")))]
 #[test]
 fn non_utf8_path_is_passed_as_one_raw_argument() {
     use std::path::PathBuf;
