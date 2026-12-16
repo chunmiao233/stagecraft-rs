@@ -1,0 +1,292 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: "1"
+  GIT_AUTHOR_NAME: stagecraft-ci
+  GIT_AUTHOR_EMAIL: stagecraft-ci@example.invalid
+  GIT_COMMITTER_NAME: stagecraft-ci
+  GIT_COMMITTER_EMAIL: stagecraft-ci@example.invalid
+
+jobs:
+  checks:
+    name: Source checks and tests
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt
+
+      - name: Check Rust source line limit
+        shell: bash
+        run: |
+          set -euo pipefail
+          count="$(find src -type f -name '*.rs' -print0 | xargs -0 cat | wc -l | tr -d '[:space:]')"
+          echo "Rust source physical lines: ${count} (limit: 8000)"
+          if [ "${count}" -gt 8000 ]; then
+            echo "error: src Rust source exceeds 8000 physical lines" >&2
+            exit 1
+          fi
+
+      - name: Forbid rustfmt::skip
+        shell: bash
+        run: |
+          set -euo pipefail
+          set +e
+          grep -RIn --include='*.rs' -F 'rustfmt::skip' src
+          status=$?
+          set -e
+          if [ "${status}" -eq 0 ]; then
+            echo "error: rustfmt::skip is forbidden in source files" >&2
+            exit 1
+          fi
+          if [ "${status}" -ne 1 ]; then
+            echo "error: failed to scan sources for rustfmt::skip (grep exit ${status})" >&2
+            exit "${status}"
+          fi
+
+      - name: Check formatting
+        run: cargo fmt --check
+
+      - name: Run tests
+        run: cargo test --locked
+
+  build:
+    name: Build and test (${{ matrix.target }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+            artifact: stagecraft-rs-x86_64-unknown-linux-gnu
+          - os: macos-15-intel
+            target: x86_64-apple-darwin
+            artifact: stagecraft-rs-x86_64-apple-darwin
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+            artifact: stagecraft-rs-x86_64-pc-windows-msvc
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: Run tests
+        run: cargo test --locked --target ${{ matrix.target }}
+
+      - name: Build release binary
+        run: cargo build --release --locked --target ${{ matrix.target }}
+
+      - name: Smoke test release binary (Unix)
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          set -euo pipefail
+          bin="$(pwd)/target/${{ matrix.target }}/release/stagecraft-rs"
+          "$bin" --version
+
+          repo="$(mktemp -d)"
+          trap 'rm -rf "$repo"' EXIT
+
+          git -C "$repo" init -q
+          git -C "$repo" config user.name "stagecraft-ci"
+          git -C "$repo" config user.email "stagecraft-ci@example.invalid"
+
+          printf 'one' > "$repo/sample.txt"
+          printf '#!/bin/sh\nprintf smoke > marker.txt\n' > "$repo/smoke.sh"
+          printf '%s\n' '{"*.txt":"sh smoke.sh"}' > "$repo/.lintstagedrc.json"
+          git -C "$repo" add sample.txt
+
+          (cd "$repo" && "$bin")
+          test -f "$repo/marker.txt"
+          test "$(cat "$repo/marker.txt")" = "smoke"
+          test "$(git -C "$repo" show :sample.txt)" = "one"
+
+      - name: Smoke test release binary (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $bin = (Resolve-Path "target/${{ matrix.target }}/release/stagecraft-rs.exe").Path
+          & $bin --version
+          if ($LASTEXITCODE -ne 0) {
+            throw "stagecraft-rs --version failed with exit code $LASTEXITCODE"
+          }
+
+          $repo = Join-Path $env:RUNNER_TEMP ("stagecraft-smoke-" + [guid]::NewGuid().ToString("N"))
+          New-Item -ItemType Directory -Path $repo | Out-Null
+          try {
+            git -C $repo init -q
+            if ($LASTEXITCODE -ne 0) { throw "git init failed" }
+
+            git -C $repo config user.name "stagecraft-ci"
+            git -C $repo config user.email "stagecraft-ci@example.invalid"
+            if ($LASTEXITCODE -ne 0) { throw "git config failed" }
+
+            [System.IO.File]::WriteAllText(
+              (Join-Path $repo "sample.txt"),
+              "one",
+              [System.Text.Encoding]::ASCII
+            )
+            [System.IO.File]::WriteAllText(
+              (Join-Path $repo "smoke.ps1"),
+              "Set-Content -Path marker.txt -Value smoke -Encoding ascii -NoNewline",
+              [System.Text.Encoding]::ASCII
+            )
+            [System.IO.File]::WriteAllText(
+              (Join-Path $repo ".lintstagedrc.json"),
+              '{"*.txt":"powershell.exe -NoProfile -ExecutionPolicy Bypass -File smoke.ps1"}',
+              [System.Text.Encoding]::ASCII
+            )
+
+            git -C $repo add sample.txt
+            if ($LASTEXITCODE -ne 0) { throw "git add failed" }
+
+            Push-Location $repo
+            try {
+              & $bin
+              $code = $LASTEXITCODE
+            } finally {
+              Pop-Location
+            }
+            if ($code -ne 0) {
+              throw "stagecraft-rs smoke run failed with exit code $code"
+            }
+
+            $markerPath = Join-Path $repo "marker.txt"
+            if (-not (Test-Path $markerPath)) {
+              throw "marker.txt was not created"
+            }
+            if ((Get-Content -Raw $markerPath) -ne "smoke") {
+              throw "marker.txt content mismatch"
+            }
+
+            $staged = git -C $repo show ":sample.txt"
+            if ($LASTEXITCODE -ne 0) { throw "git show :sample.txt failed" }
+            if ((($staged | Out-String).Trim()) -ne "one") {
+              throw "staged sample.txt content mismatch"
+            }
+          } finally {
+            Remove-Item -Path $repo -Recurse -Force -ErrorAction SilentlyContinue
+          }
+
+      - name: Package binary and checksum (Unix)
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          name="${{ matrix.artifact }}"
+          cp "target/${{ matrix.target }}/release/stagecraft-rs" "dist/${name}"
+          if command -v sha256sum >/dev/null 2>&1; then
+            (cd dist && sha256sum "${name}" > "${name}.sha256")
+          else
+            (cd dist && shasum -a 256 "${name}" > "${name}.sha256")
+          fi
+
+      - name: Package binary and checksum (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          New-Item -ItemType Directory -Path dist -Force | Out-Null
+          $name = "${{ matrix.artifact }}.exe"
+          $dest = Join-Path "dist" $name
+          Copy-Item "target/${{ matrix.target }}/release/stagecraft-rs.exe" $dest
+          $hash = (Get-FileHash -Algorithm SHA256 $dest).Hash.ToLowerInvariant()
+          $line = "$hash  $name`n"
+          $dist = (Resolve-Path "dist").Path
+          [System.IO.File]::WriteAllText(
+            (Join-Path $dist "$name.sha256"),
+            $line,
+            [System.Text.Encoding]::ASCII
+          )
+
+      - name: Upload platform binary
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.artifact }}
+          path: dist/*
+          if-no-files-found: error
+
+  benchmark:
+    name: Startup benchmark (Linux x86_64)
+    needs: checks
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Build release binary
+        run: cargo build --release --locked
+
+      - name: Run startup benchmark
+        shell: bash
+        run: bash .github/scripts/bench_startup.sh target/release/stagecraft-rs
+
+      - name: Upload raw benchmark data
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: startup-benchmark-linux-x86_64
+          path: startup-benchmark.txt
+          if-no-files-found: warn
+
+  release:
+    name: Publish GitHub release
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/')
+    needs:
+      - checks
+      - build
+      - benchmark
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Download platform binaries
+        uses: actions/download-artifact@v4
+        with:
+          pattern: stagecraft-rs-*
+          path: dist
+          merge-multiple: true
+
+      - name: Verify checksums
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd dist
+          sha256sum -c *.sha256
+
+      - name: Publish release assets
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd dist
+          if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
+            gh release upload "$GITHUB_REF_NAME" ./* --clobber
+          else
+            gh release create "$GITHUB_REF_NAME" ./* --generate-notes --verify-tag
+          fi
